@@ -101,8 +101,10 @@ REL_API = re.compile(
 ABS_URL = re.compile(r'https?://[A-Za-z0-9.\-]+(?:/[A-Za-z0-9/_.\-]*)?')
 NEXT_DATA = re.compile(r'/_next/data/[A-Za-z0-9/_.\-]+')
 FORM_BLOCK = re.compile(r'<form[\s\S]{0,600}?</form>', re.I)
-FORM_ACTION = re.compile(r'action=["\']([^"\']*)["\']', re.I)
-INPUT_NAME = re.compile(r'name=["\']([^"\']+)["\']', re.I)
+FORM_OPEN = re.compile(r'''<form(?:"[^"]*"|'[^']*'|[^>"'])*>''', re.I)
+# (?<![\w-]) so data-action / formaction / data-name are not read as action / name
+FORM_ACTION = re.compile(r'(?<![\w-])action=["\']([^"\']*)["\']', re.I)
+INPUT_NAME = re.compile(r'(?<![\w-])name=["\']([^"\']+)["\']', re.I)
 
 # third-party / framework noise to exclude from "absolute backend host" mining
 NOISE = re.compile(
@@ -203,9 +205,13 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
             if scope.in_scope_host(ju):
                 js_urls.add(ju)
         for fm in FORM_BLOCK.findall(html):
-            act = FORM_ACTION.search(fm)
+            # action lives on the opening tag; inputs are what follows it, so the
+            # form's own name="..." is not taken as a parameter
+            om = FORM_OPEN.match(fm)
+            head, body = (om.group(0), fm[om.end():]) if om else (fm, fm)
+            act = FORM_ACTION.search(head)
             forms.append({"action": urljoin(base, act.group(1)) if act else seed,
-                          "params": INPUT_NAME.findall(fm)})
+                          "params": INPUT_NAME.findall(body)})
 
     for ju in sorted(js_urls)[:max_js]:
         js, _, _ = _get(ju, allow=scope.in_scope_host)
@@ -256,6 +262,16 @@ def spa_recon(scope, seeds=None, max_js=20, interesting_only=True, log=print):
     return uniq, sorted(oos)
 
 
+# "/ai", "/go" and "/auth" are also the first letters of /airlines, /goods and
+# /authors. They count only where the path word ends ("/ai", "/ai-chat", "/go?x=1");
+# /authorize and /authentication still match "/auth".
+_KEYWORD_END = {"/ai": r"/ai(?![a-z])", "/go": r"/go(?![a-z])", "/auth": r"/auth(?!or(?!iz))"}
+
+
+def _has(url, keys):
+    return any(re.search(_KEYWORD_END[k], url) if k in _KEYWORD_END else k in url for k in keys)
+
+
 def classify(item):
     """Cheap heuristic -> likely vuln class (no LLM). Param-name signals win first."""
     url = item.get("url", "").lower()
@@ -290,7 +306,7 @@ def classify(item):
         (("jwt",), "jwt-crypto"),
     ]
     for keys, cls in rules:
-        if any(k in url for k in keys):
+        if _has(url, keys):
             return cls
     return "idor" if p else "info-leak"
 
@@ -304,7 +320,7 @@ def classify_all(item, max_classes=3):
     url = item.get("url", "").lower()
     p = (item.get("param", "") or "").lower()
     extras = []
-    if any(k in url for k in ("/chat", "/ai", "/llm", "/assistant", "/agent", "/copilot")):
+    if _has(url, ("/chat", "/ai", "/llm", "/assistant", "/agent", "/copilot")):
         extras += ["llm-ai", "ssrf", "info-leak"]
     if any(k in url for k in ("/search", "/query")) or p in ("q", "query", "search", "s", "keyword", "filter"):
         extras += ["xss", "sqli", "ssti"]
